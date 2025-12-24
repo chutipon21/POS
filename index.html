@@ -1,0 +1,182 @@
+// --- ตั้งค่า ---
+var SHEET_NAME = "Sheet1"; // ชื่อ Sheet สินค้า
+var LOG_SHEET_NAME = "Transactions"; // ชื่อ Sheet ประวัติการขาย
+var REPORT_EMAIL = "your-email@example.com"; // **แก้เป็นอีเมลของคุณ**
+
+// ชื่อคอลัมน์ (ต้องตรงกับใน Sheet)
+var COL_ID = "รหัสสินค้า";
+var COL_NAME = "ชื่อสินค้า";
+var COL_IMAGE = "ภาพสินค้า";
+var COL_STOCK = "จำนวนสินค้าในสต็อก";
+var COL_COST = "ต้นทุน/ชิ้น";
+var COL_PRICE = "ราคาขาย/ชิ้น";
+var COL_CATEGORY = "หมวดหมู่";
+
+function doGet(e) {
+  if (e.parameter.action == "getProducts") return getProducts();
+  return ContentService.createTextOutput("POS API Ready");
+}
+
+function doPost(e) {
+  try {
+    var data = JSON.parse(e.postData.contents);
+    var action = data.action;
+    if (action == "addTransaction") return addTransaction(data.data);
+    if (action == "addProduct") return addProduct(data.data);
+    if (action == "deleteProduct") return deleteProduct(data.data);
+    return createJSONOutput({status: "error", message: "Invalid action"});
+  } catch (err) {
+    return createJSONOutput({status: "error", message: err.toString()});
+  }
+}
+
+// --- ฟังก์ชันส่งรายงานรายวัน (ทำงานอัตโนมัติ) ---
+function sendDailyReport() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var logSheet = getSheet(LOG_SHEET_NAME);
+  var data = logSheet.getDataRange().getValues();
+  
+  var today = new Date();
+  today.setHours(0,0,0,0);
+  
+  var totalSales = 0;
+  var count = 0;
+  var dateStr = Utilities.formatDate(new Date(), "GMT+7", "dd/MM/yyyy");
+
+  // เริ่มเช็คจากแถวที่ 2
+  for (var i = 1; i < data.length; i++) {
+    var rowDate = new Date(data[i][0]); 
+    rowDate.setHours(0,0,0,0);
+    
+    if (rowDate.getTime() === today.getTime()) {
+      totalSales += Number(data[i][1]); // ยอดเงิน
+      count++;
+    }
+  }
+
+  if (count === 0 && totalSales === 0) return; // ถ้าไม่มียอดขาย ไม่ต้องส่ง
+
+  var subject = "สรุปยอดขายประจำวันที่ " + dateStr;
+  var body = "สรุปยอดขายร้านค้า\n" +
+             "วันที่: " + dateStr + "\n" +
+             "--------------------------------\n" +
+             "ยอดขายรวม: " + totalSales.toLocaleString() + " บาท\n" +
+             "จำนวนบิล: " + count + " บิล\n" +
+             "--------------------------------\n" +
+             "ระบบ POS อัตโนมัติ";
+             
+  MailApp.sendEmail({ to: REPORT_EMAIL, subject: subject, body: body });
+}
+
+// --- ฟังก์ชันจัดการข้อมูล (CRUD) ---
+function getSheet(name) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    if (name === LOG_SHEET_NAME) {
+       sheet = ss.insertSheet(LOG_SHEET_NAME);
+       sheet.appendRow(["Date", "Total", "Payment", "Items"]);
+    } else {
+       sheet = ss.getSheets()[0];
+    }
+  }
+  return sheet;
+}
+
+function getProducts() {
+  var sheet = getSheet(SHEET_NAME);
+  var data = sheet.getDataRange().getValues();
+  if (data.length < 2) return createJSONOutput({status: "success", products: []});
+  
+  var headers = data[0];
+  var map = {};
+  headers.forEach((h, i) => map[h.toString().trim()] = i);
+  
+  var products = [];
+  for (var i = 1; i < data.length; i++) {
+    var row = data[i];
+    if (!row[map[COL_NAME]]) continue;
+    products.push({
+      id: row[map[COL_ID]] || ("gen_" + i),
+      barcode: row[map[COL_ID]] ? String(row[map[COL_ID]]) : "",
+      name: row[map[COL_NAME]],
+      image: map[COL_IMAGE] !== undefined ? row[map[COL_IMAGE]] : "",
+      stock: map[COL_STOCK] !== undefined ? Number(row[map[COL_STOCK]]) : 0,
+      cost: map[COL_COST] !== undefined ? Number(row[map[COL_COST]]) : 0,
+      price: map[COL_PRICE] !== undefined ? Number(row[map[COL_PRICE]]) : 0,
+      category: map[COL_CATEGORY] !== undefined ? row[map[COL_CATEGORY]] : "ทั่วไป"
+    });
+  }
+  return createJSONOutput({status: "success", products: products});
+}
+
+function addTransaction(transaction) {
+  var sheet = getSheet(SHEET_NAME);
+  var logSheet = getSheet(LOG_SHEET_NAME);
+  var itemDetails = transaction.items.map(i => i.name + " (" + i.quantity + ")").join(", ");
+  logSheet.appendRow([new Date(), transaction.total, transaction.paymentMethod, itemDetails]);
+  
+  // ตัดสต็อก
+  var data = sheet.getDataRange().getValues();
+  var headers = data[0];
+  var map = {};
+  headers.forEach((h, i) => map[h.toString().trim()] = i);
+  var stockIdx = map[COL_STOCK];
+  
+  if (stockIdx !== undefined) {
+    transaction.items.forEach(item => {
+      for (var i = 1; i < data.length; i++) {
+        var rowName = data[i][map[COL_NAME]];
+        var rowId = data[i][map[COL_ID]];
+        if (rowName == item.name || (item.id && String(rowId) == String(item.id))) {
+          var current = Number(data[i][stockIdx]);
+          sheet.getRange(i + 1, stockIdx + 1).setValue(current - item.quantity);
+          break;
+        }
+      }
+    });
+  }
+  return createJSONOutput({status: "success"});
+}
+
+function addProduct(product) {
+  var sheet = getSheet(SHEET_NAME);
+  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  var map = {};
+  headers.forEach((h, i) => map[h.toString().trim()] = i);
+  
+  var newRow = [];
+  for (var i = 0; i < headers.length; i++) newRow.push("");
+  
+  if (map[COL_ID] !== undefined) newRow[map[COL_ID]] = product.barcode || product.id;
+  if (map[COL_NAME] !== undefined) newRow[map[COL_NAME]] = product.name;
+  if (map[COL_IMAGE] !== undefined) newRow[map[COL_IMAGE]] = product.image;
+  if (map[COL_STOCK] !== undefined) newRow[map[COL_STOCK]] = product.stock;
+  if (map[COL_COST] !== undefined) newRow[map[COL_COST]] = product.cost;
+  if (map[COL_PRICE] !== undefined) newRow[map[COL_PRICE]] = product.price;
+  if (map[COL_CATEGORY] !== undefined) newRow[map[COL_CATEGORY]] = product.category;
+  
+  sheet.appendRow(newRow);
+  return createJSONOutput({status: "success"});
+}
+
+function deleteProduct(data) {
+  var sheet = getSheet(SHEET_NAME);
+  var dataArr = sheet.getDataRange().getValues();
+  var headers = dataArr[0];
+  var map = {};
+  headers.forEach((h, i) => map[h.toString().trim()] = i);
+  var idCol = map[COL_ID];
+  
+  for (var i = 1; i < dataArr.length; i++) {
+    if (String(dataArr[i][idCol]) == String(data.id)) {
+      sheet.deleteRow(i + 1);
+      return createJSONOutput({status: "success"});
+    }
+  }
+  return createJSONOutput({status: "error"});
+}
+
+function createJSONOutput(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
